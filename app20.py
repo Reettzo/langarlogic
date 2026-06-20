@@ -1021,7 +1021,160 @@ elif pitch_step == "• Inference":
                 st.write(alert)
             st.info(
                 "**You can** check and review this setup if you want to optimize ingredient buffer variables further.")
+        # =========================================================================
+        # 🔁 HUMAN FEEDBACK LOOP — Closing the prediction → reality gap
+        # =========================================================================
+        st.divider()
+        st.subheader("Human Feedback Loop: Log Actual Results")
+        st.markdown(
+            "After today's Langar, enter what actually happened. The system tracks "
+            "prediction error over time and flags when accumulated drift suggests "
+            "the model needs retraining."
+        )
 
+        # Initialize session state for feedback history
+        if "feedback_log" not in st.session_state:
+            st.session_state.feedback_log = []
+
+        fb_col1, fb_col2, fb_col3 = st.columns([1, 1, 1])
+        with fb_col1:
+            actual_attendance_input = st.number_input(
+                "Actual attendance today",
+                min_value=0, max_value=2500, value=int(rf_att), step=1,
+                key="actual_att_input"
+            )
+        with fb_col2:
+            actual_waste_input = st.number_input(
+                "Actual plate waste today (KG)",
+                min_value=0.0, max_value=100.0, value=float(rf_wst), step=0.1,
+                key="actual_wst_input"
+            )
+        with fb_col3:
+            st.write("")
+            st.write("")
+            submit_feedback = st.button("Submit Actual Results", use_container_width=True, type="primary")
+
+        if submit_feedback:
+            att_error = abs(actual_attendance_input - rf_att)
+            att_error_pct = (att_error / actual_attendance_input * 100) if actual_attendance_input > 0 else 0
+            wst_error = abs(actual_waste_input - rf_wst)
+            wst_error_pct = (wst_error / actual_waste_input * 100) if actual_waste_input > 0 else 0
+
+            st.session_state.feedback_log.append({
+                "event": inf_event,
+                "weather": inf_weather,
+                "menu": inf_menu,
+                "predicted_attendance": rf_att,
+                "actual_attendance": actual_attendance_input,
+                "attendance_error_pct": round(att_error_pct, 1),
+                "predicted_waste": rf_wst,
+                "actual_waste": actual_waste_input,
+                "waste_error_pct": round(wst_error_pct, 1),
+            })
+            st.toast(f"Logged! Attendance error: {att_error_pct:.1f}% · Waste error: {wst_error_pct:.1f}%")
+
+        # ── Visible impact: running accuracy + drift gauge ──────────────────────
+        if len(st.session_state.feedback_log) > 0:
+            fb_df = pd.DataFrame(st.session_state.feedback_log)
+
+            st.markdown("#### Model Accuracy — Tracked Across Your Feedback")
+
+            avg_att_err = fb_df["attendance_error_pct"].mean()
+            avg_wst_err = fb_df["waste_error_pct"].mean()
+            latest_att_err = fb_df["attendance_error_pct"].iloc[-1]
+            latest_wst_err = fb_df["waste_error_pct"].iloc[-1]
+
+            acc_col1, acc_col2, acc_col3 = st.columns(3)
+            with acc_col1:
+                st.metric(
+                    "This entry — attendance error",
+                    f"{latest_att_err:.1f}%",
+                    delta=f"{latest_att_err - avg_att_err:+.1f}% vs running avg",
+                    delta_color="inverse"
+                )
+            with acc_col2:
+                st.metric(
+                    "This entry — waste error",
+                    f"{latest_wst_err:.1f}%",
+                    delta=f"{latest_wst_err - avg_wst_err:+.1f}% vs running avg",
+                    delta_color="inverse"
+                )
+            with acc_col3:
+                st.metric(
+                    "Feedback entries logged",
+                    len(fb_df),
+                    delta=f"{avg_att_err:.1f}% avg attendance error"
+                )
+
+            # ── Model drift gauge ────────────────────────────────────────────────
+            st.markdown("#### Model Drift Gauge")
+            st.caption(
+                "Combined average error across logged feedback. Crossing the retrain "
+                "threshold signals the model should be refit on accumulated real-world data."
+            )
+
+            combined_drift = (avg_att_err + avg_wst_err) / 2
+            RETRAIN_THRESHOLD = 20.0  # combined avg error % that should trigger retraining
+            WATCH_THRESHOLD = 12.0
+
+            if combined_drift < WATCH_THRESHOLD:
+                drift_color = "#70AB8F"
+                drift_status = "Healthy — model tracking actual results well"
+            elif combined_drift < RETRAIN_THRESHOLD:
+                drift_color = "#EF9F27"
+                drift_status = "Watch — error creeping up, monitor next few events"
+            else:
+                drift_color = "#E24B4A"
+                drift_status = "Retrain recommended — sustained drift from actual results"
+
+            gauge_pct = min(100, (combined_drift / RETRAIN_THRESHOLD) * 100)
+
+            st.markdown(f"""
+            <div style="background:#F1EFE8;border-radius:10px;padding:16px;margin-top:6px">
+              <div style="display:flex;justify-content:space-between;font-size:13px;color:#5F5E5A;margin-bottom:6px">
+                <span>0% error</span>
+                <span>Retrain threshold: {RETRAIN_THRESHOLD:.0f}%</span>
+              </div>
+              <div style="background:#E0DED4;border-radius:8px;height:22px;width:100%;position:relative;overflow:hidden">
+                <div style="background:{drift_color};height:100%;width:{gauge_pct:.1f}%;border-radius:8px;transition:width 0.4s"></div>
+                <div style="position:absolute;left:{min(95, (WATCH_THRESHOLD / RETRAIN_THRESHOLD) * 100):.1f}%;top:0;bottom:0;width:2px;background:#142231;opacity:0.4"></div>
+              </div>
+              <div style="margin-top:10px;font-size:14px;font-weight:600;color:{drift_color}">
+                {drift_status}
+              </div>
+              <div style="font-size:12px;color:#5F5E5A;margin-top:2px">
+                Combined average drift: <strong>{combined_drift:.1f}%</strong> across {len(fb_df)} logged event(s)
+              </div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            if combined_drift >= RETRAIN_THRESHOLD:
+                st.error(
+                    f"🔴 **Retraining recommended.** Average error across {len(fb_df)} feedback "
+                    f"entries ({combined_drift:.1f}%) has crossed the {RETRAIN_THRESHOLD:.0f}% threshold. "
+                    f"In production, this would trigger an automated retraining job using the "
+                    f"accumulated actual results as new training data."
+                )
+
+            # ── Feedback history table ──────────────────────────────────────────
+            with st.expander(f"View all {len(fb_df)} logged feedback entries"):
+                display_df = fb_df.rename(columns={
+                    "event": "Event", "weather": "Weather", "menu": "Menu",
+                    "predicted_attendance": "Predicted Att.", "actual_attendance": "Actual Att.",
+                    "attendance_error_pct": "Att. Error %",
+                    "predicted_waste": "Predicted Waste", "actual_waste": "Actual Waste",
+                    "waste_error_pct": "Waste Error %",
+                })
+                st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+                if st.button("Clear feedback history"):
+                    st.session_state.feedback_log = []
+                    st.rerun()
+        else:
+            st.info(
+                "No feedback logged yet this session. Submit actual results above to start "
+                "tracking model accuracy and building the drift gauge."
+            )
     st.divider()
 
     # STEP E: FEATURE IMPORTANCE PROFILE
